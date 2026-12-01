@@ -24,6 +24,7 @@ import queue
 import secrets
 import signal
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -440,9 +441,40 @@ def start_live(run: Optional[str]) -> Dict[str, Any]:
     p = LIVE.get("proc")
     if p and p.poll() is None:
         return {"url": "http://127.0.0.1:5050/", "status": "already running"}
+
+    # A finished process can leave a log handle in LIVE. Close it before replacing it.
+    previous_log = LIVE.pop("log", None)
+    if previous_log is not None:
+        previous_log.close()
+
     args = ["live"] + (["--run-dir", os.path.join("mirofish_runs", run)] if run else [])
-    LIVE["proc"] = subprocess.Popen(["bash", MM, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    log = tempfile.TemporaryFile(mode="w+b")
+    try:
+        proc = subprocess.Popen(
+            ["bash", MM, *args],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+    except Exception:
+        log.close()
+        raise
+
+    LIVE["proc"] = proc
+    LIVE["log"] = log
     time.sleep(1.5)
+
+    returncode = proc.poll()
+    if returncode is not None:
+        log.seek(0, os.SEEK_END)
+        size = log.tell()
+        log.seek(max(0, size - 4000))
+        output = log.read().decode("utf-8", "replace").strip()
+        log.close()
+        LIVE.pop("log", None)
+        LIVE.pop("proc", None)
+        detail = output or f"process exited with status {returncode}"
+        raise RuntimeError(f"Live dashboard failed to start (exit code {returncode}): {detail}")
+
     return {"url": "http://127.0.0.1:5050/", "status": "started",
             "hint": "Open the URL in a browser (in the Claude desktop app, the browser pane)."}
 
